@@ -91,7 +91,7 @@ class ScriptGenerator:
         return self._tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
 
     @staticmethod
-    def _extract_json(raw: str) -> Any:
+    def _extract_json(raw: str, expected_type: Optional[type] = None) -> Any:
         cleaned = raw.strip()
         fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
         if fence_match:
@@ -100,8 +100,9 @@ class ScriptGenerator:
         # Remove trailing commas before } or ] that small LLMs occasionally emit
         cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
         decoder = json.JSONDecoder()
+        start_chars = "{" if expected_type is dict else "{["
         for idx, ch in enumerate(cleaned):
-            if ch in "{[":
+            if ch in start_chars:
                 try:
                     obj, _ = decoder.raw_decode(cleaned, idx)
                     return obj
@@ -122,13 +123,13 @@ class ScriptGenerator:
         for attempt in range(1, retries + 1):
             raw = self._chat(system_prompt, prompt, max_new_tokens=max_new_tokens)
             try:
-                parsed = self._extract_json(raw)
+                parsed = self._extract_json(raw, expected_type=expected_type)
                 if expected_type is dict and isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
                     parsed = parsed[0]
-                if expected_type is dict and isinstance(parsed, list) and parsed and all(isinstance(x, str) for x in parsed):
-                    raise ValueError("Got JSON array of strings instead of JSON object")
-                if expected_type is list and isinstance(parsed, dict) and isinstance(parsed.get("scenes"), list):
-                    parsed = parsed["scenes"]
+                if expected_type is list and isinstance(parsed, dict):
+                    first_list = next((v for v in parsed.values() if isinstance(v, list)), None)
+                    if first_list is not None:
+                        parsed = first_list
                 if expected_type is not None and not isinstance(parsed, expected_type):
                     raise ValueError(f"Expected {expected_type.__name__}, got {type(parsed).__name__}")
                 return parsed
@@ -216,34 +217,35 @@ class ScriptGenerator:
             "Always respond with valid JSON only, no markdown commentary."
         )
 
-        # Step 1: Metadata, outline beats, and shorts
-        outline_prompt = (
-            f"Create a documentary video plan for topic: '{topic}'.\n"
+        # Step 1a: Metadata and shorts (small JSON, never truncates)
+        meta_prompt = (
+            f"Create metadata and {num_shorts} short-form scripts for a documentary on: '{topic}'.\n"
             f"Audience: {audience}. Tone: {tone}. Visual style: {style}.\n"
             f"Return a JSON object with:\n"
             f"- title (string)\n"
             f"- description (string, 2-3 sentences)\n"
             f"- hashtags (array of 5 strings)\n"
             f"- visual_continuity (object with style_prefix and palette)\n"
-            f"- section_topics (array of {scene_count} distinct, sequential scene subtopics covering intro, mechanism, examples, and conclusion)\n"
             f"- shorts (array of {num_shorts} objects, each with: short_id ('short_1'..), title, hook, "
             f"narration_text (80-100 words), source_scene_ids (array of scene_001..), hashtags (array))."
         )
-        outline = self._chat_json(system_prompt, outline_prompt, max_new_tokens=2048, expected_type=dict)
-        if not isinstance(outline, dict):
-            raise RuntimeError(f"Expected JSON object for outline, got {type(outline).__name__}")
+        outline = self._chat_json(system_prompt, meta_prompt, max_new_tokens=1536, expected_type=dict)
 
-        beats = [str(b).strip() for b in outline.get("section_topics", []) if str(b).strip()]
+        # Step 1b: Outline beats in batches of up to 15
+        beats: List[str] = []
         while len(beats) < scene_count:
-            missing = scene_count - len(beats)
-            ext_prompt = (
-                f"For documentary '{topic}', we already have {len(beats)} scene topics ending with: "
-                f"{beats[-3:]}. Generate {missing} MORE distinct sequential scene subtopics as a JSON array of strings."
+            need = min(15, scene_count - len(beats))
+            tail_ctx = f" Continuing after: {beats[-3:]}" if beats else ""
+            beat_prompt = (
+                f"For documentary '{outline.get('title', topic)}' ({scene_count} total scenes), "
+                f"generate {need} distinct, sequential scene subtopics (scenes {len(beats) + 1} to {len(beats) + need})."
+                f"{tail_ctx}\nReturn ONLY a JSON array of {need} short strings."
             )
-            extra = self._chat_json(system_prompt, ext_prompt, max_new_tokens=1024, expected_type=list)
-            if not isinstance(extra, list) or not extra:
-                raise RuntimeError(f"Failed to extend outline beats to {scene_count} scenes.")
-            beats.extend(str(b).strip() for b in extra if str(b).strip())
+            extra = self._chat_json(system_prompt, beat_prompt, max_new_tokens=768, expected_type=list)
+            cleaned_extra = [str(b).strip() for b in extra if str(b).strip()]
+            if not cleaned_extra:
+                raise RuntimeError(f"Failed to generate outline beats at index {len(beats)}.")
+            beats.extend(cleaned_extra)
         beats = beats[:scene_count]
 
         # Step 2: Generate scenes in small batches so 1.5B never truncates JSON
