@@ -25,6 +25,8 @@ echo "[3/4] Installing Python dependencies from requirements.txt..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 python3 -m pip install --no-cache-dir --disable-pip-version-check -r "$REPO_ROOT/requirements.txt"
+# Remove incompatible pre-installed bitsandbytes if present (triggers triton.ops error with Triton 3.x)
+python3 -m pip uninstall -y -q bitsandbytes >/dev/null 2>&1 || true
 
 # On Python >=3.13 (e.g. Kaggle), kokoro==0.9.2 requires <3.13, so install it in an isolated Python 3.11 venv via uv.
 if ! python3 -c "import kokoro" >/dev/null 2>&1; then
@@ -42,6 +44,7 @@ import shutil
 import torch
 import soundfile
 import diffusers
+from diffusers import StableDiffusionPipeline
 import transformers
 import googleapiclient
 
