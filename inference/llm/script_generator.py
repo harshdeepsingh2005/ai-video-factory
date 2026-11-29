@@ -163,7 +163,7 @@ class ScriptGenerator:
             if req_video:
                 video_count += 1
 
-            req_image = bool(scene.get("requires_image_gen", not req_video))
+            req_image = not req_video
             ext = "mp4" if req_video else "png"
             scene_id = str(scene.get("scene_id") or f"scene_{idx:03d}")
             narration = str(scene.get("narration_segment", "")).strip()
@@ -202,14 +202,14 @@ class ScriptGenerator:
         """Generate full script, storyboard, metadata, and short-form scripts via Qwen2.5-1.5B."""
         if num_scenes is None:
             if target_duration_sec >= 540:
-                scene_count = max(40, min(60, round(target_duration_sec / 13.3)))
+                scene_count = max(40, min(60, round(target_duration_sec / 11.0)))
             else:
                 scene_count = max(5, round(target_duration_sec / 13.5))
         else:
             scene_count = num_scenes
 
         scene_dur = round(target_duration_sec / float(scene_count), 2)
-        words_per_scene = max(25, min(45, round(scene_dur * 2.5)))
+        words_per_scene = max(28, min(45, round(scene_dur * 2.8)))
 
         system_prompt = (
             "You are a senior documentary scriptwriter and video producer. "
@@ -265,7 +265,7 @@ class ScriptGenerator:
                 f"Write scenes {start + 1} to {end} of {scene_count} for these beats:\n{beat_lines}\n\n"
                 f"Return a JSON array of exactly {len(batch_beats)} objects, each with:\n"
                 f"- scene_id (string, e.g. 'scene_{start + 1:03d}')\n"
-                f"- narration_segment (string, {words_per_scene}-{words_per_scene + 10} words of engaging spoken narration, no stage directions)\n"
+                f"- narration_segment (string, 2-3 full sentences totaling {words_per_scene}-{words_per_scene + 12} words of engaging spoken narration, no stage directions)\n"
                 f"- visual_prompt (string, detailed concrete visual scene description, no text overlays)\n"
                 f"- requires_video_gen (boolean, matching the hint above)\n"
                 f"- requires_image_gen (boolean, opposite of requires_video_gen)\n"
@@ -313,16 +313,23 @@ class ScriptGenerator:
             if not str(sh.get("narration_text", "")).strip():
                 raise RuntimeError(f"Short {sh['short_id']} has empty narration_text.")
 
+        vc = outline.get(
+            "visual_continuity",
+            {"style_prefix": f"{style}, consistent lighting, ", "palette": "deep slate and cyan"},
+        )
+        if isinstance(vc, dict) and vc.get("style_prefix"):
+            sp = str(vc["style_prefix"]).strip()
+            if sp and not sp.endswith(","):
+                sp += ","
+            vc["style_prefix"] = f"{sp} "
+
         print(f"[LLM] Generated {len(scenes)} scenes ({total_words} words) and {len(shorts)} shorts.")
         return {
             "topic": topic,
             "title": str(outline.get("title") or topic),
             "description": str(outline.get("description") or f"Deep dive into {topic}."),
             "hashtags": outline.get("hashtags", ["#ai", "#documentary", "#science"]),
-            "visual_continuity": outline.get(
-                "visual_continuity",
-                {"style_prefix": f"{style}, consistent lighting, ", "palette": "deep slate and cyan"},
-            ),
+            "visual_continuity": vc,
             "full_narration": full_narration,
             "storyboard": scenes,
             "shorts": shorts,
