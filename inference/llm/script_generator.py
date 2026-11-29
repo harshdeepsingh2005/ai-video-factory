@@ -115,19 +115,30 @@ class ScriptGenerator:
         user_prompt: str,
         max_new_tokens: int = 1536,
         retries: int = 3,
+        expected_type: Optional[type] = None,
     ) -> Any:
         last_err: Optional[Exception] = None
         prompt = user_prompt
         for attempt in range(1, retries + 1):
             raw = self._chat(system_prompt, prompt, max_new_tokens=max_new_tokens)
             try:
-                return self._extract_json(raw)
+                parsed = self._extract_json(raw)
+                if expected_type is dict and isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+                    parsed = parsed[0]
+                if expected_type is dict and isinstance(parsed, list) and parsed and all(isinstance(x, str) for x in parsed):
+                    raise ValueError("Got JSON array of strings instead of JSON object")
+                if expected_type is list and isinstance(parsed, dict) and isinstance(parsed.get("scenes"), list):
+                    parsed = parsed["scenes"]
+                if expected_type is not None and not isinstance(parsed, expected_type):
+                    raise ValueError(f"Expected {expected_type.__name__}, got {type(parsed).__name__}")
+                return parsed
             except Exception as exc:
                 last_err = exc
                 print(f"[LLM] JSON parse failed (attempt {attempt}/{retries}): {exc}")
+                type_hint = "JSON object {...}" if expected_type is dict else "JSON array [...]" if expected_type is list else "valid RFC-8259 JSON"
                 prompt = (
                     f"{user_prompt}\n\n"
-                    "CRITICAL: Output ONLY valid RFC-8259 JSON. No markdown fences, no comments, no trailing commas."
+                    f"CRITICAL: Output ONLY a {type_hint}. No markdown fences, no comments, no trailing commas."
                 )
         raise RuntimeError(f"Qwen2.5-1.5B failed to produce valid JSON after {retries} attempts: {last_err}")
 
@@ -218,7 +229,7 @@ class ScriptGenerator:
             f"- shorts (array of {num_shorts} objects, each with: short_id ('short_1'..), title, hook, "
             f"narration_text (80-100 words), source_scene_ids (array of scene_001..), hashtags (array))."
         )
-        outline = self._chat_json(system_prompt, outline_prompt, max_new_tokens=2048)
+        outline = self._chat_json(system_prompt, outline_prompt, max_new_tokens=2048, expected_type=dict)
         if not isinstance(outline, dict):
             raise RuntimeError(f"Expected JSON object for outline, got {type(outline).__name__}")
 
@@ -229,7 +240,7 @@ class ScriptGenerator:
                 f"For documentary '{topic}', we already have {len(beats)} scene topics ending with: "
                 f"{beats[-3:]}. Generate {missing} MORE distinct sequential scene subtopics as a JSON array of strings."
             )
-            extra = self._chat_json(system_prompt, ext_prompt, max_new_tokens=1024)
+            extra = self._chat_json(system_prompt, ext_prompt, max_new_tokens=1024, expected_type=list)
             if not isinstance(extra, list) or not extra:
                 raise RuntimeError(f"Failed to extend outline beats to {scene_count} scenes.")
             beats.extend(str(b).strip() for b in extra if str(b).strip())
@@ -261,7 +272,7 @@ class ScriptGenerator:
                 f"- duration (number, {scene_dur})\n"
                 f"- transition ('crossfade')"
             )
-            batch_data = self._chat_json(system_prompt, batch_prompt, max_new_tokens=1536)
+            batch_data = self._chat_json(system_prompt, batch_prompt, max_new_tokens=1536, expected_type=list)
             if isinstance(batch_data, dict) and "scenes" in batch_data:
                 batch_data = batch_data["scenes"]
             if not isinstance(batch_data, list) or len(batch_data) < len(batch_beats):
