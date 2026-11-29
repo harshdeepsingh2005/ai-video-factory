@@ -20,18 +20,25 @@ else
     echo "WARNING: nvidia-smi not found. Running in CPU-only mode."
 fi
 
-# 3. Install pinned Python dependencies
+# 3. Install Python dependencies
 echo "[3/4] Installing Python dependencies from requirements.txt..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 python3 -m pip install --no-cache-dir --disable-pip-version-check -r "$REPO_ROOT/requirements.txt"
+
+# On Python >=3.13 (e.g. Kaggle), kokoro==0.9.2 requires <3.13, so install it in an isolated Python 3.11 venv via uv.
+if ! python3 -c "import kokoro" >/dev/null 2>&1; then
+    echo "[3b/4] Installing Kokoro-82M in Python 3.11 venv (/tmp/kokoro_venv)..."
+    python3 -m pip install -q --no-cache-dir uv
+    uv venv --clear --python 3.11 /tmp/kokoro_venv
+    uv pip install --python /tmp/kokoro_venv/bin/python kokoro==0.9.2 soundfile==0.13.0 numpy==1.26.4
+fi
 
 # 4. Verify PyTorch CUDA, key packages, and FFmpeg
 echo "[4/4] Verifying PyTorch CUDA, Kokoro, Diffusers, and FFmpeg..."
 python3 - << 'EOF'
 import shutil
 import torch
-import kokoro
 import soundfile
 import diffusers
 import transformers
@@ -46,5 +53,10 @@ if torch.cuda.is_available():
 print(f"FFmpeg path: {shutil.which('ffmpeg')}")
 print(f"FFprobe path: {shutil.which('ffprobe')}")
 EOF
+if python3 -c "import kokoro" >/dev/null 2>&1; then
+    echo "Kokoro: available in primary Python"
+else
+    /tmp/kokoro_venv/bin/python -c "import kokoro, soundfile; print('Kokoro: available in /tmp/kokoro_venv')"
+fi
 
 echo "=== Setup complete ==="

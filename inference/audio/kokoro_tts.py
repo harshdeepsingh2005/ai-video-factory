@@ -7,7 +7,9 @@ narration into chunks, synthesizes at 24 kHz, and concatenates cleanly.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Dict, List
 
@@ -66,7 +68,33 @@ class KokoroTTSGenerator:
         chunks_dir = output_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
 
-        pipe = self._load()
+        try:
+            pipe = self._load()
+        except ImportError:
+            venv_py = Path("/tmp/kokoro_venv/bin/python")
+            if not venv_py.exists():
+                raise
+            payload = json.dumps(
+                {
+                    "lang_code": self.lang_code,
+                    "voice": self.voice,
+                    "sample_rate": self.sample_rate,
+                    "segments": segments,
+                    "output_dir": str(output_dir),
+                    "pause_sec": pause_sec,
+                }
+            )
+            env = {**os.environ, "PYTHONPATH": str(Path.cwd())}
+            runner = (
+                "import json, sys; from pathlib import Path; "
+                "from inference.audio.kokoro_tts import KokoroTTSGenerator; "
+                "d = json.load(sys.stdin); "
+                "g = KokoroTTSGenerator(d['lang_code'], d['voice'], d['sample_rate']); "
+                "g.synthesize_narration(d['segments'], Path(d['output_dir']), d['pause_sec'])"
+            )
+            subprocess.run([str(venv_py), "-c", runner], input=payload, text=True, check=True, env=env)
+            return json.loads((output_dir / "audio_metadata.json").read_text(encoding="utf-8"))
+
         pause_samples = np.zeros(int(self.sample_rate * pause_sec), dtype=np.float32)
 
         all_audio: List[np.ndarray] = []

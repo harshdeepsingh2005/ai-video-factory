@@ -7,18 +7,18 @@ diffusers==0.32.2
 accelerate==1.2.1
 safetensors==0.4.5
 huggingface-hub==0.27.1
-sentencepiece==0.2.0
-protobuf==5.29.2
+sentencepiece>=0.2.0
+protobuf>=5.29.2
 einops==0.8.0
 
 # Quantization & memory efficiency (optional/T4-compatible)
 bitsandbytes==0.45.0
 
-# Audio & Kokoro-82M TTS (CPU-friendly)
-kokoro==0.9.2
+# Audio & Kokoro-82M TTS (CPU-friendly; on Python >=3.13 setup.sh installs kokoro in /tmp/kokoro_venv)
+kokoro==0.9.2; python_version < "3.13"
 soundfile==0.13.0
-numpy==1.26.4
-scipy==1.14.1
+numpy>=1.26.4
+scipy>=1.14.1
 
 # Media & Image Processing
 Pillow==11.0.0
