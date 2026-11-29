@@ -30,8 +30,9 @@ python3 -m pip install --no-cache-dir --disable-pip-version-check -r "$REPO_ROOT
 if ! python3 -c "import kokoro" >/dev/null 2>&1; then
     echo "[3b/4] Installing Kokoro-82M in Python 3.11 venv (/tmp/kokoro_venv)..."
     python3 -m pip install -q --no-cache-dir uv
-    uv venv --clear --python 3.11 /tmp/kokoro_venv
+    uv venv --seed --clear --python 3.11 /tmp/kokoro_venv
     uv pip install --python /tmp/kokoro_venv/bin/python kokoro==0.9.2 soundfile==0.13.0 numpy==1.26.4
+    /tmp/kokoro_venv/bin/python -m spacy download en_core_web_sm -q
 fi
 
 # 4. Verify PyTorch CUDA, key packages, and FFmpeg
@@ -56,7 +57,7 @@ EOF
 if python3 -c "import kokoro" >/dev/null 2>&1; then
     echo "Kokoro: available in primary Python"
 else
-    /tmp/kokoro_venv/bin/python -c "import kokoro, soundfile; print('Kokoro: available in /tmp/kokoro_venv')"
+    /tmp/kokoro_venv/bin/python -c "import kokoro, soundfile, spacy; spacy.load('en_core_web_sm'); print('Kokoro + spaCy: available in /tmp/kokoro_venv')"
 fi
 
 echo "=== Setup complete ==="
