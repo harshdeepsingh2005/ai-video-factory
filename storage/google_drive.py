@@ -117,10 +117,11 @@ class GoogleDriveClient:
         if not local_path.exists():
             raise FileNotFoundError(f"Cannot upload missing file: {local_path}")
 
+        file_size = local_path.stat().st_size
         service = self._get_service()
         media = MediaFileUpload(
             str(local_path),
-            resumable=True,
+            resumable=file_size > 0,
             chunksize=chunk_size_bytes,
         )
         metadata = {"name": local_path.name, "parents": [parent_folder_id]}
@@ -129,12 +130,15 @@ class GoogleDriveClient:
             media_body=media,
             fields="id, name, size",
         )
-        response = None
-        while response is None:
-            _, response = request.next_chunk()
+        if file_size == 0:
+            response = request.execute(num_retries=3)
+        else:
+            response = None
+            while response is None:
+                _, response = request.next_chunk(num_retries=3)
 
         return {
             "id": response["id"],
             "name": response["name"],
-            "size": int(response.get("size", local_path.stat().st_size)),
+            "size": int(response.get("size", file_size)),
         }

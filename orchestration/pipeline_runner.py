@@ -6,7 +6,7 @@ import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -43,6 +43,7 @@ def run_pipeline(
     tone: str = "engaging, clear, documentary",
     style: str = "cinematic, clean editorial visuals",
     upload_to_drive: bool = False,
+    num_scenes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute all 11 production stages sequentially with checkpoint recovery."""
     models_cfg = yaml.safe_load(Path("configs/models.yaml").read_text(encoding="utf-8"))
@@ -97,6 +98,7 @@ def run_pipeline(
                 target_duration_sec=target_duration_sec,
                 num_shorts=num_shorts,
                 max_video_clips=prod_cfg["max_ai_video_clips_per_job"],
+                num_scenes=num_scenes,
             )
             llm.unload()
             package_path.write_text(json.dumps(package, indent=2), encoding="utf-8")
@@ -195,6 +197,15 @@ def run_pipeline(
             checkpoint(JobState.VIDEO_GENERATION)
 
         # Stage 6 & 7: Long-form Render
+        chunk_durations = {
+            c["scene_id"]: float(c["duration_sec"]) + 0.25
+            for c in audio_meta.get("chunks", [])
+            if "scene_id" in c and "duration_sec" in c
+        }
+        for scene in storyboard:
+            if scene["scene_id"] in chunk_durations:
+                scene["duration"] = max(2.0, round(chunk_durations[scene["scene_id"]], 3))
+
         longform_mp4 = assets.path("Long-Form", f"{job_id}_longform.mp4")
         if not is_stage_done(manifest, JobState.LONGFORM_RENDER):
             render_longform_video(
@@ -275,13 +286,20 @@ def run_pipeline(
             date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             folders = drive.ensure_production_tree(date_str)
             uploaded: Dict[str, Any] = {}
-            for sub in ["Long-Form", "Shorts", "Thumbnails", "Narration", "Subtitles", "Scripts", "Manifest"]:
-                for file_path in assets.dirs[sub].glob("*"):
+            for sub in ["Long-Form", "Shorts", "Thumbnails", "Narration", "Subtitles", "Scripts", "Assets"]:
+                for file_path in sorted(assets.dirs[sub].glob("*")):
                     if file_path.is_file():
                         res = drive.upload_file(file_path, folders[sub])
                         uploaded[str(file_path.name)] = res["id"]
+                        print(f"[Drive] Uploaded {sub}/{file_path.name} -> {res['id']}")
             manifest["output_file_ids"] = uploaded
             checkpoint(JobState.DRIVE_UPLOAD)
+            for file_path in sorted(assets.dirs["Manifest"].glob("*")):
+                if file_path.is_file():
+                    res = drive.upload_file(file_path, folders["Manifest"])
+                    uploaded[str(file_path.name)] = res["id"]
+            manifest["output_file_ids"] = uploaded
+            ckpt.save(manifest)
 
         manifest["state"] = JobState.COMPLETED.value
         ckpt.save(manifest)

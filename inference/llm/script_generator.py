@@ -53,6 +53,7 @@ class ScriptGenerator:
 
         use_cuda = torch.cuda.is_available() and self.device != "cpu"
         dtype = torch.float16 if use_cuda else torch.float32
+        print(f"[LLM] Loading {self.repo_id} (cuda={use_cuda}, dtype={dtype})...")
         self._tokenizer = AutoTokenizer.from_pretrained(
             self.repo_id, cache_dir=self.cache_dir
         )
@@ -64,6 +65,7 @@ class ScriptGenerator:
         )
         if not use_cuda:
             self._model.to("cpu")
+        print(f"[LLM] Loaded {self.repo_id} on device={self._model.device}")
 
     def _chat(self, system_prompt: str, user_prompt: str, max_new_tokens: int = 2048) -> str:
         import torch
@@ -90,10 +92,44 @@ class ScriptGenerator:
 
     @staticmethod
     def _extract_json(raw: str) -> Any:
-        match = re.search(r"(\{.*\}|\[.*\])", raw, flags=re.DOTALL)
-        if not match:
-            raise ValueError("No JSON object or array found in LLM output.")
-        return json.loads(match.group(1))
+        cleaned = raw.strip()
+        fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
+
+        # Remove trailing commas before } or ] that small LLMs occasionally emit
+        cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(cleaned):
+            if ch in "{[":
+                try:
+                    obj, _ = decoder.raw_decode(cleaned, idx)
+                    return obj
+                except json.JSONDecodeError:
+                    continue
+        raise ValueError(f"No valid JSON object or array found in LLM output: {raw[:300]!r}")
+
+    def _chat_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_new_tokens: int = 1536,
+        retries: int = 3,
+    ) -> Any:
+        last_err: Optional[Exception] = None
+        prompt = user_prompt
+        for attempt in range(1, retries + 1):
+            raw = self._chat(system_prompt, prompt, max_new_tokens=max_new_tokens)
+            try:
+                return self._extract_json(raw)
+            except Exception as exc:
+                last_err = exc
+                print(f"[LLM] JSON parse failed (attempt {attempt}/{retries}): {exc}")
+                prompt = (
+                    f"{user_prompt}\n\n"
+                    "CRITICAL: Output ONLY valid RFC-8259 JSON. No markdown fences, no comments, no trailing commas."
+                )
+        raise RuntimeError(f"Qwen2.5-1.5B failed to produce valid JSON after {retries} attempts: {last_err}")
 
     @staticmethod
     def normalize_storyboard(
@@ -150,96 +186,134 @@ class ScriptGenerator:
         target_duration_sec: int = 600,
         num_shorts: int = 3,
         max_video_clips: int = 6,
+        num_scenes: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Generate full script, storyboard, metadata, and 3 short-form scripts."""
-        num_scenes = max(6, min(40, target_duration_sec // 15))
+        """Generate full script, storyboard, metadata, and short-form scripts via Qwen2.5-1.5B."""
+        if num_scenes is None:
+            if target_duration_sec >= 540:
+                scene_count = max(40, min(60, round(target_duration_sec / 13.3)))
+            else:
+                scene_count = max(5, round(target_duration_sec / 13.5))
+        else:
+            scene_count = num_scenes
+
+        scene_dur = round(target_duration_sec / float(scene_count), 2)
+        words_per_scene = max(25, min(45, round(scene_dur * 2.5)))
+
         system_prompt = (
             "You are a senior documentary scriptwriter and video producer. "
             "Always respond with valid JSON only, no markdown commentary."
         )
-        user_prompt = (
-            f"Create a video production plan for topic: '{topic}'.\n"
-            f"Target audience: {audience}. Tone: {tone}. Visual style: {style}.\n"
-            f"Target duration: {target_duration_sec} seconds across {num_scenes} scenes.\n"
-            f"Return a JSON object with keys:\n"
+
+        # Step 1: Metadata, outline beats, and shorts
+        outline_prompt = (
+            f"Create a documentary video plan for topic: '{topic}'.\n"
+            f"Audience: {audience}. Tone: {tone}. Visual style: {style}.\n"
+            f"Return a JSON object with:\n"
             f"- title (string)\n"
-            f"- description (string)\n"
+            f"- description (string, 2-3 sentences)\n"
             f"- hashtags (array of 5 strings)\n"
             f"- visual_continuity (object with style_prefix and palette)\n"
-            f"- scenes (array of {num_scenes} objects, each with: scene_id, narration_segment, "
-            f"visual_prompt, visual_type ('video_clip'|'ai_image'|'title_card'), "
-            f"requires_video_gen (boolean, true for at most {max_video_clips} hero scenes), "
-            f"requires_image_gen (boolean), duration (number in seconds), transition ('crossfade'|'cut'))\n"
-            f"- shorts (array of {num_shorts} objects, each with: short_id, title, hook, "
-            f"narration_text, source_scene_ids (array), hashtags (array))."
+            f"- section_topics (array of {scene_count} distinct, sequential scene subtopics covering intro, mechanism, examples, and conclusion)\n"
+            f"- shorts (array of {num_shorts} objects, each with: short_id ('short_1'..), title, hook, "
+            f"narration_text (80-100 words), source_scene_ids (array of scene_001..), hashtags (array))."
         )
+        outline = self._chat_json(system_prompt, outline_prompt, max_new_tokens=2048)
+        if not isinstance(outline, dict):
+            raise RuntimeError(f"Expected JSON object for outline, got {type(outline).__name__}")
 
-        raw = self._chat(system_prompt, user_prompt, max_new_tokens=3072)
-        try:
-            data = self._extract_json(raw)
-        except Exception:
-            # Deterministic fallback structure if 1.5B output had syntax noise
-            data = self._fallback_package(topic, style, target_duration_sec, num_shorts)
+        beats = [str(b).strip() for b in outline.get("section_topics", []) if str(b).strip()]
+        while len(beats) < scene_count:
+            missing = scene_count - len(beats)
+            ext_prompt = (
+                f"For documentary '{topic}', we already have {len(beats)} scene topics ending with: "
+                f"{beats[-3:]}. Generate {missing} MORE distinct sequential scene subtopics as a JSON array of strings."
+            )
+            extra = self._chat_json(system_prompt, ext_prompt, max_new_tokens=1024)
+            if not isinstance(extra, list) or not extra:
+                raise RuntimeError(f"Failed to extend outline beats to {scene_count} scenes.")
+            beats.extend(str(b).strip() for b in extra if str(b).strip())
+        beats = beats[:scene_count]
 
-        scenes = self.normalize_storyboard(
-            data.get("scenes", []), max_video_clips=max_video_clips
+        # Step 2: Generate scenes in small batches so 1.5B never truncates JSON
+        raw_scenes: List[Dict[str, Any]] = []
+        batch_size = 5
+        hero_indices = set(
+            round(i * (scene_count - 1) / max(1, max_video_clips - 1))
+            for i in range(min(max_video_clips, scene_count))
         )
-        if not scenes:
-            data = self._fallback_package(topic, style, target_duration_sec, num_shorts)
-            scenes = self.normalize_storyboard(data["scenes"], max_video_clips=max_video_clips)
+        for start in range(0, scene_count, batch_size):
+            end = min(start + batch_size, scene_count)
+            batch_beats = beats[start:end]
+            beat_lines = "\n".join(
+                f"- scene_{start + idx + 1:03d} (requires_video_gen={'true' if (start + idx) in hero_indices else 'false'}): {b}"
+                for idx, b in enumerate(batch_beats)
+            )
+            batch_prompt = (
+                f"Documentary title: '{outline.get('title', topic)}' (style: {style}).\n"
+                f"Write scenes {start + 1} to {end} of {scene_count} for these beats:\n{beat_lines}\n\n"
+                f"Return a JSON array of exactly {len(batch_beats)} objects, each with:\n"
+                f"- scene_id (string, e.g. 'scene_{start + 1:03d}')\n"
+                f"- narration_segment (string, {words_per_scene}-{words_per_scene + 10} words of engaging spoken narration, no stage directions)\n"
+                f"- visual_prompt (string, detailed concrete visual scene description, no text overlays)\n"
+                f"- requires_video_gen (boolean, matching the hint above)\n"
+                f"- requires_image_gen (boolean, opposite of requires_video_gen)\n"
+                f"- duration (number, {scene_dur})\n"
+                f"- transition ('crossfade')"
+            )
+            batch_data = self._chat_json(system_prompt, batch_prompt, max_new_tokens=1536)
+            if isinstance(batch_data, dict) and "scenes" in batch_data:
+                batch_data = batch_data["scenes"]
+            if not isinstance(batch_data, list) or len(batch_data) < len(batch_beats):
+                raise RuntimeError(
+                    f"Batch {start + 1}-{end} returned {len(batch_data) if isinstance(batch_data, list) else type(batch_data).__name__}, "
+                    f"expected {len(batch_beats)} scenes."
+                )
+            for idx, item in enumerate(batch_data[: len(batch_beats)]):
+                item["scene_id"] = f"scene_{start + idx + 1:03d}"
+                item["duration"] = float(item.get("duration") or scene_dur)
+                raw_scenes.append(item)
 
-        full_narration = "\n\n".join(s["narration_segment"] for s in scenes if s["narration_segment"])
+        scenes = self.normalize_storyboard(raw_scenes, max_video_clips=max_video_clips)
+        if len(scenes) != scene_count:
+            raise RuntimeError(f"Expected {scene_count} scenes after normalization, got {len(scenes)}")
 
+        for s in scenes:
+            if len(s["narration_segment"].split()) < 6 or not s["visual_prompt"]:
+                raise RuntimeError(f"Scene {s['scene_id']} has empty/insufficient LLM content: {s}")
+
+        full_narration = "\n\n".join(s["narration_segment"] for s in scenes)
+        total_words = len(full_narration.split())
+        if num_scenes is None and target_duration_sec >= 540:
+            if not (40 <= len(scenes) <= 60):
+                raise RuntimeError(f"10-minute production requires 40-60 scenes, got {len(scenes)}")
+            if total_words < 800:
+                raise RuntimeError(f"10-minute narration too short ({total_words} words < 800)")
+
+        valid_ids = {s["scene_id"] for s in scenes}
+        shorts = outline.get("shorts", [])[:num_shorts]
+        if len(shorts) < num_shorts:
+            raise RuntimeError(f"Expected {num_shorts} shorts from LLM, got {len(shorts)}")
+        for j, sh in enumerate(shorts, start=1):
+            sh.setdefault("short_id", f"short_{j}")
+            sh["source_scene_ids"] = [
+                sid for sid in sh.get("source_scene_ids", []) if sid in valid_ids
+            ] or [scenes[(j - 1) % len(scenes)]["scene_id"]]
+            if not str(sh.get("narration_text", "")).strip():
+                raise RuntimeError(f"Short {sh['short_id']} has empty narration_text.")
+
+        print(f"[LLM] Generated {len(scenes)} scenes ({total_words} words) and {len(shorts)} shorts.")
         return {
             "topic": topic,
-            "title": data.get("title", topic),
-            "description": data.get("description", f"Deep dive into {topic}."),
-            "hashtags": data.get("hashtags", ["#ai", "#documentary", "#science"]),
-            "visual_continuity": data.get(
+            "title": str(outline.get("title") or topic),
+            "description": str(outline.get("description") or f"Deep dive into {topic}."),
+            "hashtags": outline.get("hashtags", ["#ai", "#documentary", "#science"]),
+            "visual_continuity": outline.get(
                 "visual_continuity",
                 {"style_prefix": f"{style}, consistent lighting, ", "palette": "deep slate and cyan"},
             ),
             "full_narration": full_narration,
             "storyboard": scenes,
-            "shorts": data.get("shorts", [])[:num_shorts],
-        }
-
-    @staticmethod
-    def _fallback_package(
-        topic: str, style: str, target_duration_sec: int, num_shorts: int
-    ) -> Dict[str, Any]:
-        scene_dur = max(10.0, target_duration_sec / 6.0)
-        scenes = []
-        for i in range(1, 7):
-            is_hero = i in (1, 4)
-            scenes.append(
-                {
-                    "scene_id": f"scene_{i:03d}",
-                    "narration_segment": f"Part {i} exploring {topic} in detail.",
-                    "visual_prompt": f"{style}, visual representation of {topic}, part {i}",
-                    "visual_type": "video_clip" if is_hero else "ai_image",
-                    "requires_video_gen": is_hero,
-                    "requires_image_gen": not is_hero,
-                    "duration": scene_dur,
-                    "transition": "crossfade",
-                }
-            )
-        shorts = [
-            {
-                "short_id": f"short_{j}",
-                "title": f"{topic} — Key Insight #{j}",
-                "hook": f"Here is one surprising fact about {topic}.",
-                "narration_text": f"Here is one surprising fact about {topic}. Part {j} explains why it matters.",
-                "source_scene_ids": [f"scene_{j:03d}"],
-                "hashtags": ["#shorts", "#explained"],
-            }
-            for j in range(1, num_shorts + 1)
-        ]
-        return {
-            "title": topic,
-            "description": f"An overview of {topic}.",
-            "hashtags": ["#explained", "#deepdive"],
-            "scenes": scenes,
             "shorts": shorts,
         }
 

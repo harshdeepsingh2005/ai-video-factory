@@ -40,7 +40,6 @@ class HybridImageGenerator:
                 self.repo_id,
                 torch_dtype=dtype,
                 cache_dir=self.cache_dir,
-                safety_checker=None,
             )
             if torch.cuda.is_available():
                 self._pipe.to("cuda")
